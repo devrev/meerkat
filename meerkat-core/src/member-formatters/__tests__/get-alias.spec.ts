@@ -189,6 +189,18 @@ describe('get-alias', () => {
   });
 
   describe('constructAliasForSQL', () => {
+    it('escapes embedded quotes in SQL aliases while keeping the AST alias raw', () => {
+      const name = 'orders.total_amount';
+      const alias = 'Total "Amount"';
+      const sqlAlias = '"Total ""Amount"""';
+
+      expect(constructAliasForSQL(name, alias)).toBe(sqlAlias);
+      expect(
+        constructAlias({ name, alias, shouldWrapAliasWithQuotes: true })
+      ).toBe(sqlAlias);
+      expect(constructAliasForAST(name, alias)).toBe(alias);
+    });
+
     it('should return safe key with underscores when no custom alias', () => {
       const result = constructAliasForSQL('orders.total_amount', undefined);
       expect(result).toBe('orders__total_amount');

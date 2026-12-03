@@ -16,7 +16,10 @@ import { splitIntoDataSourceAndFields } from './split-into-data-source-and-field
  * getAliasForSQL("orders.total", schema) // "orders__total"
  * ```
  */
-export const getAliasForSQL = (name: string, tableSchema: TableSchema): string => {
+export const getAliasForSQL = (
+  name: string,
+  tableSchema: TableSchema
+): string => {
   const [, field] = splitIntoDataSourceAndFields(name);
   return constructAliasForSQL(name, findInSchema(field, tableSchema)?.alias);
 };
@@ -34,7 +37,10 @@ export const getAliasForSQL = (name: string, tableSchema: TableSchema): string =
  * getAliasForAST("orders.total", schema) // "orders__total"
  * ```
  */
-export const getAliasForAST = (name: string, tableSchema: TableSchema): string => {
+export const getAliasForAST = (
+  name: string,
+  tableSchema: TableSchema
+): string => {
   const [, field] = splitIntoDataSourceAndFields(name);
   return constructAliasForAST(name, findInSchema(field, tableSchema)?.alias);
 };
@@ -53,7 +59,7 @@ export const constructAliasForSQL = (
 ): string => {
   if (alias) {
     // Custom aliases always need quotes in SQL context (may contain spaces/special chars)
-    return `"${alias}"`;
+    return `"${alias.replace(/"/g, '""')}"`;
   }
   // Underscore notation doesn't need quotes
   return memberKeyToSafeKey(name);
@@ -127,14 +133,9 @@ export const constructAlias = ({
   alias?: string;
   shouldWrapAliasWithQuotes: boolean;
 }): string => {
-  if (alias) {
-    if (shouldWrapAliasWithQuotes) {
-      // Alias may contain special characters or spaces, so we need to wrap in quotes.
-      return `"${alias}"`;
-    }
-    return alias;
-  }
-  return memberKeyToSafeKey(name);
+  return shouldWrapAliasWithQuotes
+    ? constructAliasForSQL(name, alias)
+    : constructAliasForAST(name, alias);
 };
 
 /**
