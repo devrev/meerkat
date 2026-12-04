@@ -83,3 +83,7 @@ async function main() {
 
 main();
 ```
+
+## Export from authored SQL
+
+Call `generateExportSqlFromQuery` when the source query already defines the filters and ordering. Pass the query without a statement terminator, the selected output columns in CSV order, and a positive row cap. Each column supplies its output name, display header, and Meerkat type. Use simple identifiers for the source and output names, such as `sql_widget` and `col_0`. The resolution config uses those names as member keys, such as `sql_widget.col_0`. Meerkat applies the same lookup and display rules as structured exports.

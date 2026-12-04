@@ -17,11 +17,13 @@ import {
   TableSchema,
   wrapWithRowIdOrderingAndExclusion,
 } from '@devrev/meerkat-core';
-import { AsyncDuckDBConnection } from '@duckdb/duckdb-wasm';
-import { cubeQueryToSQL } from '../browser-cube-to-sql/browser-cube-to-sql';
+import {
+  cubeQueryToSQL,
+  type CubeQueryToSQLParams,
+} from '../browser-cube-to-sql/browser-cube-to-sql';
 
 export interface CubeQueryToSQLWithResolutionParams {
-  connection: AsyncDuckDBConnection;
+  connection: CubeQueryToSQLParams['connection'];
   query: Query;
   tableSchemas: TableSchema[];
   resolutionConfig: ResolutionConfig;
@@ -85,33 +87,154 @@ export const cubeQueryToSQLWithResolution = async ({
     contextParams,
   });
 
-  if (!columnProjections) {
-    columnProjections = [...(query.dimensions || []), ...query.measures];
+  return resolveQueryOutput({
+    baseSql,
+    tableSchemas,
+    tableSchemasWithoutAliases,
+    resolutionConfig,
+    columnProjections: columnProjections ?? [
+      ...(query.dimensions || []),
+      ...query.measures,
+    ],
+    query,
+    connection,
+    contextParams,
+  });
+};
+
+export interface AuthoredSqlExportColumn {
+  name: string;
+  header: string;
+  type: Dimension['type'];
+}
+
+export interface GenerateExportSqlFromQueryParams {
+  connection: CubeQueryToSQLParams['connection'];
+  sourceSql: string;
+  sourceName: string;
+  columns: readonly AuthoredSqlExportColumn[];
+  resolutionConfig: ResolutionConfig;
+  rowLimit: number;
+}
+
+/** Resolve and project the named outputs of an already filtered and ordered SQL query. */
+export const generateExportSqlFromQuery = async ({
+  connection,
+  sourceSql,
+  sourceName,
+  columns,
+  resolutionConfig,
+  rowLimit,
+}: GenerateExportSqlFromQueryParams): Promise<string> => {
+  if (!Number.isSafeInteger(rowLimit) || rowLimit <= 0) {
+    throw new Error('Export row limit must be a positive safe integer');
   }
-  // This is to ensure that, only the column projection columns
-  // are being resolved and other definitions are ignored.
-  resolutionConfig.columnConfigs = resolutionConfig.columnConfigs.filter(
-    (config) => {
-      return columnProjections?.includes(config.name);
-    }
-  );
+  if (columns.length === 0) {
+    throw new Error('SQL export requires at least one output column');
+  }
+
+  const memberIdentifier = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+  if (
+    !memberIdentifier.test(sourceName) ||
+    columns.some(({ name }) => !memberIdentifier.test(name))
+  ) {
+    throw new Error('SQL export requires simple source and column names');
+  }
+
+  const columnProjections = columns.map(({ name }) => `${sourceName}.${name}`);
+  const outputNames = columnProjections.map(memberKeyToSafeKey);
+  if (
+    new Set(outputNames.map((name) => name.toLowerCase())).size !==
+    columns.length
+  ) {
+    throw new Error('SQL export requires distinct output column names');
+  }
+
+  const projection = columns
+    .map(({ name }, index) => `"${name}" AS "${outputNames[index]}"`)
+    .join(', ');
+  const baseSql = `SELECT ${projection} FROM (\n${sourceSql}\n) AS __export_source LIMIT ${rowLimit}`;
+  const dimensions = columns.map(({ name, type }) => ({
+    name,
+    sql: `"${name}"`,
+    type,
+  }));
+  const tableSchema = {
+    name: sourceName,
+    sql: sourceSql,
+    dimensions,
+    measures: [],
+  };
+  const schemaWithHeaders = {
+    ...tableSchema,
+    dimensions: dimensions.map((dimension, index) => ({
+      ...dimension,
+      alias: columns[index].header,
+    })),
+  };
+
+  return resolveQueryOutput({
+    baseSql,
+    tableSchemas: [schemaWithHeaders],
+    tableSchemasWithoutAliases: [tableSchema],
+    resolutionConfig,
+    columnProjections,
+    query: {},
+    connection,
+  });
+};
+
+const resolveQueryOutput = async ({
+  baseSql,
+  tableSchemas,
+  tableSchemasWithoutAliases,
+  resolutionConfig,
+  columnProjections,
+  query,
+  connection,
+  contextParams,
+}: {
+  baseSql: string;
+  tableSchemas: TableSchema[];
+  tableSchemasWithoutAliases: TableSchema[];
+  resolutionConfig: ResolutionConfig;
+  columnProjections: string[];
+  query: Pick<Query, 'order'>;
+  connection: CubeQueryToSQLParams['connection'];
+  contextParams?: ContextParams;
+}) => {
+  const generateSql = (params: Omit<CubeQueryToSQLParams, 'connection'>) =>
+    cubeQueryToSQL({ connection, ...params });
+  const selectedColumns = new Set(columnProjections);
+  const selectedResolutionConfig = {
+    ...resolutionConfig,
+    columnConfigs: resolutionConfig.columnConfigs.filter(({ name }) =>
+      selectedColumns.has(name)
+    ),
+  };
 
   const baseSchema: TableSchema = createBaseTableSchema(
     baseSql,
-    tableSchemasWithoutAliases, // Use alias-free schemas
-    resolutionConfig,
+    tableSchemasWithoutAliases,
+    selectedResolutionConfig,
     [],
     columnProjections
   );
 
   // At this point, filters/sorts are baked into baseSql using original values
   // We can now override dimensions/measures in the base schema with custom SQL expressions for display
-  const schemaWithOverrides = applySqlOverrides(baseSchema, resolutionConfig);
+  const schemaWithOverrides = applySqlOverrides(
+    baseSchema,
+    selectedResolutionConfig
+  );
 
-  // Transform field names in configs to match base table schema format
-  resolutionConfig.columnConfigs.forEach((config) => {
-    config.name = memberKeyToSafeKey(config.name);
-  });
+  const safeResolutionConfig = {
+    ...selectedResolutionConfig,
+    columnConfigs: selectedResolutionConfig.columnConfigs.map((config) => ({
+      ...config,
+      name: memberKeyToSafeKey(config.name),
+    })),
+  };
 
   const rowIdDimension: Dimension = {
     name: ROW_ID_DIMENSION_NAME,
@@ -124,44 +247,39 @@ export const cubeQueryToSQLWithResolution = async ({
     alias: ROW_ID_DIMENSION_NAME,
   };
   schemaWithOverrides.dimensions.push(rowIdDimension);
-  columnProjections.push(ROW_ID_DIMENSION_NAME);
 
   // Generate SQL with row_id and unnested arrays
   const unnestTableSchema = await coreGetUnnestTableSchema({
     baseTableSchema: schemaWithOverrides,
-    resolutionConfig,
+    resolutionConfig: safeResolutionConfig,
     contextParams,
-    cubeQueryToSQL: async (params) =>
-      cubeQueryToSQL({ connection, ...params }),
+    cubeQueryToSQL: generateSql,
   });
 
   //  Apply resolution (join with lookup tables)
   const resolvedTableSchema = await coreGetResolvedTableSchema({
     baseTableSchema: unnestTableSchema,
-    resolutionConfig,
+    resolutionConfig: safeResolutionConfig,
     contextParams,
-    columnProjections,
-    cubeQueryToSQL: async (params) =>
-      cubeQueryToSQL({ connection, ...params }),
+    columnProjections: [...columnProjections, ROW_ID_DIMENSION_NAME],
+    cubeQueryToSQL: generateSql,
   });
 
   // Re-aggregate to reverse the unnest
   const aggregatedTableSchema = await coreGetAggregatedSql({
     resolvedTableSchema,
-    resolutionConfig,
+    resolutionConfig: safeResolutionConfig,
     contextParams,
-    cubeQueryToSQL: async (params) =>
-      cubeQueryToSQL({ connection, ...params }),
+    cubeQueryToSQL: generateSql,
   });
 
   // Apply aliases and generate final SQL
   const sqlWithAliases = await applyAliases({
     aggregatedTableSchema,
     originalTableSchemas: tableSchemas,
-    resolutionConfig,
+    resolutionConfig: safeResolutionConfig,
     contextParams,
-    cubeQueryToSQL: async (params) =>
-      cubeQueryToSQL({ connection, ...params }),
+    cubeQueryToSQL: generateSql,
   });
 
   // Wrap with row_id ordering and exclusion

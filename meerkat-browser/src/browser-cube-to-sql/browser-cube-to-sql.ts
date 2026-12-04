@@ -18,7 +18,7 @@ import { AsyncDuckDBConnection } from '@duckdb/duckdb-wasm';
 
 const getQueryOutput = async (
   query: string,
-  connection: AsyncDuckDBConnection
+  connection: Pick<AsyncDuckDBConnection, 'query'>
 ) => {
   const queryOutput = await connection.query(query);
   const parsedOutputQuery = queryOutput.toArray().map((row) => row.toJSON());
@@ -26,7 +26,7 @@ const getQueryOutput = async (
 };
 
 export interface CubeQueryToSQLParams {
-  connection: AsyncDuckDBConnection;
+  connection: Pick<AsyncDuckDBConnection, 'query'>;
   query: Query;
   tableSchemas: TableSchema[];
   contextParams?: ContextParams;
